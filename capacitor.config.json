@@ -1,0 +1,14 @@
+{
+  "appId": "ca.alexis.carnetdenotes",
+  "appName": "Carnet de notes",
+  "webDir": "www",
+  "backgroundColor": "#1c1d1f",
+  "android": {
+    "adjustMarginsForEdgeToEdge": "force"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "iconColor": "#FFC400"
+    }
+  }
+}
