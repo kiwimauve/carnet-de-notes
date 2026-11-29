@@ -31,6 +31,8 @@ main{max-width:640px;margin:0 auto;padding:26px max(4vw,14px) 60px}
 #mic svg{width:42%;height:42%;pointer-events:none}
 #mic.on{transform:translateY(6px) scale(1.04);background:radial-gradient(circle at 35% 30%,#ff8a74,var(--r) 50%,#b52a18);color:#fff;box-shadow:0 4px 0 #7d1d10,0 0 0 0 rgba(229,64,42,.5);animation:pulse 1.2s infinite}
 @keyframes pulse{70%{box-shadow:0 4px 0 #7d1d10,0 0 0 24px rgba(229,64,42,0)}}
+#mic.wait{animation:none;opacity:.85}
+#mic.on:not(.wait){background:radial-gradient(circle at 35% 30%,#ff8a74,var(--r) 50%,#b52a18)}
 @media(prefers-reduced-motion:reduce){#mic.on{animation:none}}
 #micLabel{margin-top:14px;font:600 20px "Barlow Condensed",sans-serif;text-align:center}
 .hint{color:var(--mute);font-size:14px;text-align:center;margin:2px 0 0}
@@ -104,7 +106,7 @@ a.callink{font-size:13px;color:var(--ink)}
   <div class="mic-wrap">
     <button id="mic" aria-label="Tenir enfoncé pour dicter"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="8.5" y="2.5" width="7" height="12" rx="3.5" fill="currentColor"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7"/></svg></button>
     <div id="micLabel">Tiens enfoncé et parle</div>
-    <p class="hint" id="micHint">Lâche pour enregistrer. Dis « demain », « jeudi » ou « le 5 décembre » pour la classer à ce jour.</p>
+    <p class="hint" id="micHint">Attends « Parle… » (vibration), parle, puis lâche. Dis « demain », « jeudi » ou « le 5 décembre » pour la classer à ce jour.</p>
   </div>
   <p id="live" aria-live="polite"></p>
   <div id="status" role="status"></div>
@@ -426,55 +428,93 @@ $('#file').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)r
   save();renderAll();schedule();status(k+' note(s) restaurée(s).')}catch(err){status('Fichier de sauvegarde illisible.')}e.target.value=''});
 
 /* ---------- Dictée : tenir enfoncé ---------- */
+// États : idle → starting (le micro s'ouvre) → listening (parle) → closing (on récupère les derniers mots) → idle
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-let rec=null,holding=false,running=false,finalTxt='',partTxt='',pendingSave=false,finished=true,speechOk=false;
 const mic=$('#mic');
-function ui(on){mic.classList.toggle('on',on);$('#micLabel').textContent=on?'J\'écoute… lâche pour enregistrer':'Tiens enfoncé et parle'}
-function showLive(){$('#live').textContent=(finalTxt+partTxt).trim()}
-function finish(){if(finished)return;finished=true;pendingSave=false;ui(false);
-  const txt=(finalTxt+partTxt).trim();finalTxt='';partTxt='';$('#live').textContent='';
-  if(txt)addNote(txt);else status('Rien entendu. Tiens le bouton et parle un peu plus fort.')}
-if(SPEECH){
-  SPEECH.addListener('partialResults',d=>{const m=d&&d.matches&&d.matches[0];if(typeof m==='string'){partTxt=m;showLive()}});
-  try{SPEECH.addListener('listeningState',d=>{if(d&&d.status==='stopped'){running=false;
-    if(holding){if(partTxt.trim())finalTxt+=partTxt.trim()+' ';partTxt='';startNative()}
-    else if(pendingSave)setTimeout(finish,250)}})}catch(e){}
-}else if(SR){
-  rec=new SR();rec.lang='fr-CA';rec.interimResults=true;rec.continuous=true;
-  rec.onresult=e=>{let p='';for(let i=e.resultIndex;i<e.results.length;i++){const t=e.results[i][0].transcript;if(e.results[i].isFinal)finalTxt+=t.trim()+' ';else p+=t}partTxt=p;showLive()};
-  rec.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed'){holding=false;status('Micro refusé — autorise-le dans les réglages.')}else if(e.error==='network'){holding=false;status('La dictée a besoin d\'Internet. Écris ta note au clavier.')}};
-  rec.onend=()=>{running=false;if(holding){try{rec.start();running=true;return}catch(e){}}if(pendingSave)finish();else ui(false)};
-}else{$('#micLabel').textContent='Dictée non disponible';$('#micHint').textContent='Écris ta note au clavier.'}
+let st='idle',holding=false,segs=[],seg='',speechOk=false,pressAt=0,sessionId=0,closeTimer=null,hardTimer=null,restartTries=0,rec=null;
+const label=$('#micLabel');
+function setState(s){st=s;mic.classList.toggle('on',s==='starting'||s==='listening');mic.classList.toggle('wait',s==='starting'||s==='closing');
+  label.textContent={idle:'Tiens enfoncé et parle',starting:'Une seconde…',listening:'Parle… lâche pour enregistrer',closing:'J\'enregistre…'}[s]}
+const allText=()=>(segs.join(' ')+' '+seg).replace(/\s+/g,' ').trim();
+const showLive=()=>{$('#live').textContent=allText()};
+function buzz(p){try{navigator.vibrate&&navigator.vibrate(p)}catch(_){}}
+function commitSeg(){if(seg.trim()){segs.push(seg.trim())}seg=''}
+function finish(id){if(id!==sessionId||st==='idle')return;clearTimeout(closeTimer);clearTimeout(hardTimer);
+  commitSeg();const txt=allText();segs=[];seg='';$('#live').textContent='';setState('idle');
+  if(txt)addNote(txt);else status('Rien entendu. Attends « Parle… » avant de commencer, puis garde le doigt sur le bouton.')}
 
-async function startNative(){
-  try{running=true;const p=SPEECH.start({language:'fr-CA',maxResults:1,partialResults:true,popup:false});
-    if(p&&p.then)p.then(r=>{const m=r&&r.matches&&r.matches[0];if(typeof m==='string'&&m.length>=partTxt.length){partTxt=m;showLive()}}).catch(e=>{running=false;if(holding&&/permission/i.test(String(e&&e.message)))status('Micro refusé — autorise-le dans les réglages Android.')})}
-  catch(e){running=false}}
-async function ensureSpeech(){if(speechOk)return true;
-  try{const a=await SPEECH.available();if(a&&a.available===false){status('La reconnaissance vocale n\'est pas disponible sur ce téléphone (installe l\'app Google).');return false}
+/* --- moteur Android --- */
+async function nativeStart(id){
+  if(id!==sessionId)return;
+  try{const p=SPEECH.start({language:'fr-CA',maxResults:1,partialResults:true,popup:false});
+    if(p&&p.then)p.then(r=>{const m=r&&r.matches&&r.matches[0];if(id===sessionId&&typeof m==='string'&&m.length>=seg.length){seg=m;showLive()}})
+      .catch(e=>{if(id!==sessionId)return;const msg=String(e&&e.message||e);
+        if(/permission/i.test(msg)){status('Micro refusé — autorise-le dans les réglages Android.');sessionId++;setState('idle');return}
+        // occupé ou rien entendu : on réessaie tant que le doigt est sur le bouton
+        if(holding&&restartTries<6){restartTries++;setTimeout(()=>nativeStart(id),180*restartTries)}
+        else if(!holding)finish(id)});
+    // si l'événement « started » n'arrive pas, on considère le micro ouvert après 700 ms
+    setTimeout(()=>{if(id===sessionId&&st==='starting'){setState('listening');buzz(35)}},700);
+  }catch(e){if(holding&&restartTries<6){restartTries++;setTimeout(()=>nativeStart(id),200*restartTries)}}
+}
+if(SPEECH){
+  SPEECH.addListener('partialResults',d=>{const m=d&&d.matches&&d.matches[0];if(typeof m==='string'&&st!=='idle'){seg=m;showLive()}});
+  try{SPEECH.addListener('listeningState',d=>{const id=sessionId;if(!d)return;
+    if(d.status==='started'){restartTries=0;if(st==='starting'){setState('listening');buzz(35)}}
+    else if(d.status==='stopped'){
+      if(holding&&(st==='listening'||st==='starting')){commitSeg();setTimeout(()=>{if(holding&&id===sessionId)nativeStart(id)},120)}  // pause dans la phrase : on relance
+      else if(st==='closing'){clearTimeout(closeTimer);closeTimer=setTimeout(()=>finish(id),350)}}})}catch(e){}
+}
+
+/* --- moteur navigateur (version web) --- */
+if(!SPEECH&&SR){
+  rec=new SR();rec.lang='fr-CA';rec.interimResults=true;rec.continuous=true;
+  rec.onstart=()=>{if(st==='starting'){setState('listening');buzz(35)}};
+  rec.onresult=e=>{let p='';for(let i=e.resultIndex;i<e.results.length;i++){const t=e.results[i][0].transcript;if(e.results[i].isFinal)segs.push(t.trim());else p+=t}seg=p;showLive()};
+  rec.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed'){sessionId++;setState('idle');status('Micro refusé — autorise-le dans les réglages.')}else if(e.error==='network'){status('La dictée a besoin d\'Internet.')}};
+  rec.onend=()=>{const id=sessionId;if(holding){commitSeg();try{rec.start()}catch(_){}return}if(st==='closing')setTimeout(()=>finish(id),200)};
+}
+if(!SPEECH&&!SR){label.textContent='Dictée non disponible';$('#micHint').textContent='Écris ta note au clavier.'}
+
+async function ensureSpeech(){if(speechOk||!SPEECH)return true;
+  try{const a=await SPEECH.available();if(a&&a.available===false){status('La reconnaissance vocale n\'est pas disponible (installe ou mets à jour l\'app Google).');return false}
     let p=await SPEECH.checkPermissions();if(p.speechRecognition!=='granted')p=await SPEECH.requestPermissions();
     speechOk=p.speechRecognition==='granted';if(!speechOk)status('Micro refusé — autorise-le dans Réglages › Applis › Carnet de notes.');return speechOk}catch(e){status('Micro indisponible : '+(e&&e.message||e));return false}}
+if(SPEECH)setTimeout(()=>{SPEECH.checkPermissions().then(p=>{speechOk=p.speechRecognition==='granted'}).catch(()=>{})},500);
 
-function press(e){e.preventDefault();
+async function press(e){
+  if(e&&e.cancelable)e.preventDefault();
   if(!SPEECH&&!rec){$('details.type').open=true;$('#txt').focus();return}
   if(holding)return;
-  if(SPEECH&&!speechOk){ensureSpeech().then(ok=>{if(ok)status('Micro autorisé. Tiens le bouton enfoncé et parle.')});return}
-  holding=true;pendingSave=false;finished=false;finalTxt='';partTxt='';$('#live').textContent='';
-  try{mic.setPointerCapture&&e.pointerId!==undefined&&mic.setPointerCapture(e.pointerId)}catch(_){}
-  ui(true);try{navigator.vibrate&&navigator.vibrate(40)}catch(_){}
-  if(SPEECH)startNative();else if(!running){try{rec.start();running=true}catch(_){}}}
-function release(e){if(!holding)return;holding=false;pendingSave=true;
-  try{navigator.vibrate&&navigator.vibrate(20)}catch(_){}
-  setTimeout(async()=>{
-    if(SPEECH){try{await SPEECH.stop()}catch(_){}setTimeout(finish,1200)}
-    else{try{rec.stop()}catch(_){}if(!running)finish()}
-  },450)}
+  if(SPEECH&&!speechOk){if(await ensureSpeech())status('Micro autorisé. Tiens le bouton enfoncé et parle.');return}
+  // une note précédente est encore en cours d'enregistrement : on la termine d'abord
+  if(st!=='idle'){finish(sessionId)}
+  holding=true;pressAt=Date.now();sessionId++;const id=sessionId;segs=[];seg='';restartTries=0;$('#live').textContent='';
+  try{e&&e.pointerId!==undefined&&mic.setPointerCapture(e.pointerId)}catch(_){}
+  setState('starting');buzz(15);
+  if(SPEECH)nativeStart(id);else{try{rec.start()}catch(_){}}
+}
+function release(e){
+  if(!holding)return;holding=false;const id=sessionId;const held=Date.now()-pressAt;
+  if(held<350&&!allText()){sessionId++;setState('idle');try{SPEECH?SPEECH.stop():rec.stop()}catch(_){}status('Garde le doigt sur le bouton pendant que tu parles, puis lâche.');return}
+  setState('closing');buzz(20);
+  // on laisse 600 ms pour les derniers mots, puis on coupe le micro
+  setTimeout(async()=>{if(id!==sessionId)return;
+    try{SPEECH?await SPEECH.stop():rec.stop()}catch(_){}
+    closeTimer=setTimeout(()=>finish(id),1500);    // si le téléphone ne confirme pas l'arrêt
+  },600);
+  hardTimer=setTimeout(()=>finish(id),4000);
+}
 mic.addEventListener('pointerdown',press);
 mic.addEventListener('pointerup',release);
-mic.addEventListener('pointercancel',release);
+// on ignore un simple glissement du doigt : seul le lâcher (ou la perte du doigt) termine
+mic.addEventListener('pointercancel',e=>{setTimeout(()=>{if(holding)release(e)},150)});
+mic.addEventListener('lostpointercapture',e=>{if(holding)release(e)});
 mic.addEventListener('contextmenu',e=>e.preventDefault());
+mic.addEventListener('touchstart',e=>{if(e.cancelable)e.preventDefault()},{passive:false});
 mic.addEventListener('keydown',e=>{if((e.key===' '||e.key==='Enter')&&!e.repeat)press(e)});
 mic.addEventListener('keyup',e=>{if(e.key===' '||e.key==='Enter')release(e)});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&holding)release()});
 
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){renderAll()}});
 if(!NATIVE&&'serviceWorker'in navigator&&location.protocol==='https:'){navigator.serviceWorker.register('sw.js').catch(()=>{})}
