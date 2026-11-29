@@ -54,7 +54,15 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          set +e
+          ./gradlew assembleRelease --no-daemon --console=plain > ../gradle.log 2>&1
+          CODE=$?
+          set -e
+          tail -80 ../gradle.log
+          if [ $CODE -ne 0 ]; then
+            grep -E "error:|FAILURE|What went wrong|e: |Could not|> " ../gradle.log | grep -v "^> Task" | head -25 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            exit $CODE
+          fi
 
       - name: Signer l'APK
         env:
