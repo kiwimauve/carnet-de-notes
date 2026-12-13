@@ -281,8 +281,8 @@ function addNote(text){
 function renderCal(){
   $('#month').textContent=view.toLocaleDateString('fr-CA',{month:'long',year:'numeric'});
   const counts={},rems={};for(const n of notes){counts[n.day]=(counts[n.day]||0)+1;if(n.remAt&&!n.done)rems[n.day]=1}
-  const first=new Date(view);const start=addD(first,-((first.getDay()+6)%7));
-  let h=['L','M','M','J','V','S','D'].map(d=>`<div class="dow">${d}</div>`).join('');
+  const first=new Date(view);const start=addD(first,-first.getDay());
+  let h=['D','L','M','M','J','V','S'].map(d=>`<div class="dow">${d}</div>`).join('');
   const t=dk(new Date());
   for(let i=0;i<42;i++){const d=addD(start,i),k=dk(d);if(i%7===0&&i>0&&d.getMonth()!==view.getMonth()&&d>view)break;
     const c=counts[k]||0;const dots=c?`<span class="dot">${'<i></i>'.repeat(Math.min(c,3)).replace('<i></i>',rems[k]?'<i class="rem"></i>':'<i></i>')}</span>`:'';
